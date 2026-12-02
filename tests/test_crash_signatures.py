@@ -10,7 +10,7 @@ import valkey
 
 from valkey_fuzzer.batch import signature_key, signature_label
 from valkey_fuzzer.components import capabilities, command_sequence
-from valkey_fuzzer.components.oracles import CRASH_PATTERNS, LivenessOracle, scan_for_crashes
+from valkey_fuzzer.components.oracles import CRASH_PATTERNS, LivenessOracle, crash_cause, scan_for_crashes
 from valkey_fuzzer.minimize import failure_signature, same_failure
 from valkey_fuzzer.plan import ComponentSpec, DeploymentProviderIdentity, EvidenceRequirement, ExecutionPlan
 from valkey_fuzzer.protocols import ComponentRole
@@ -128,6 +128,21 @@ def test_only_a_crash_report_a_fatal_exit_or_a_signal_marks_a_liveness_fail_as_a
 
     assert result.status is ComponentStatus.FAIL and problem in result.summary
     assert result.crash is crash
+
+
+def test_an_aborts_cause_names_the_frame_past_the_abort_machinery():
+    # A SIGABRT's stack starts in pthread_kill (or raise/abort/__assert_fail) on every build: naming that
+    # frame made every abort "signal: 6 in pthread_kill", one cause for unrelated bugs (fuzzer-walk #87).
+    report = [
+        "15411:M 04 Nov 2026 19:01:58.508 # valkey 255.255.255 crashed by signal: 6, si_code: -6",
+        "/usr/lib/x86_64-linux-gnu/libc.so.6(pthread_kill+0x11c) [0x793788aa8910]",
+        "/usr/lib/x86_64-linux-gnu/libc.so.6(raise+0x16) [0x793788a5526e]",
+        "/usr/lib/x86_64-linux-gnu/libc.so.6(abort+0xd3) [0x793788a388ff]",
+        "libsearch.so(_ZN13valkey_search7FTDebugEv+0x34) [0x7937889d57b6]",
+    ]
+    assert crash_cause(report) == "crashed by signal: 6 in _ZN13valkey_search7FTDebugEv"
+    # A stack of machinery alone still names its first frame rather than none.
+    assert crash_cause(report[:2]) == "crashed by signal: 6 in pthread_kill"
 
 
 def test_a_crash_report_in_the_log_of_a_hung_server_is_still_a_crash():

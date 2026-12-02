@@ -93,6 +93,10 @@ _CRASH_CAUSES = tuple(
 # [0x5f6c528877e6]".
 _FRAME_FUNCTION = re.compile(r"\(([A-Za-z_]\w*)\+0x[0-9a-fA-F]+\) \[0x[0-9a-fA-F]+\]")
 
+# An abort's stack starts in the machinery that delivers it (pthread_kill, raise, abort, an assert's
+# __assert_fail), the same for every abort: the first frame past it is where the abort came from.
+_ABORT_MACHINERY = re.compile(r"^(pthread_kill|raise|gsignal|abort|__assert\w*)$")
+
 # The function the sanitizer's SUMMARY line names ("SUMMARY: AddressSanitizer: heap-use-after-free
 # src/socket.c:511:15 in connBlock"), never a leak's allocation count ("leaked in 11 allocation(s)").
 _SANITIZER_FUNCTION = re.compile(r"SUMMARY: \w*Sanitizer: .* in ([A-Za-z_]\w*)")
@@ -108,9 +112,12 @@ def crash_cause(lines: Sequence[str]) -> str:
             match = pattern.search(line)
             if match:
                 if match.group(1).startswith("crashed by signal"):
-                    frame = next(filter(None, map(_FRAME_FUNCTION.search, lines)), None)
+                    # Past the abort machinery: a SIGABRT's stack starts in pthread_kill/raise/abort on
+                    # every build, so naming that frame made every abort one cause and one walk issue.
+                    frames = [f.group(1) for f in filter(None, map(_FRAME_FUNCTION.search, lines))]
+                    frame = next((f for f in frames if not _ABORT_MACHINERY.match(f)), frames[0] if frames else None)
                     if frame is not None:
-                        return f"{match.group(1)} in {frame.group(1)}"
+                        return f"{match.group(1)} in {frame}"
                 if "Sanitizer: " in match.group(1):
                     # Without the function, every use-after-free is one cause, so two different bugs share
                     # a failure signature and a walk's issue.
