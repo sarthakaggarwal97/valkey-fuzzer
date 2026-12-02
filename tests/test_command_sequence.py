@@ -336,6 +336,25 @@ def test_under_json_an_expect_holds_for_the_value_the_reply_holds(builds, reply,
     assert (result.status.value == "PASS") is holds, result.summary
 
 
+@pytest.mark.parametrize(
+    ("reply", "not_equals", "holds"),
+    [
+        # As in the proposed test for valkey-search#1766, which validation refused: the capped cursor reply must
+        # no longer be the full page of ids.
+        ([b"a", b"b"], ["a", "b"], False),
+        ([b"a"], ["a", "b"], True),
+        (b"a", ["a"], True),
+        ({b"f": b"v"}, {"f": "v"}, False),
+    ],
+)
+def test_an_expect_not_equal_takes_a_list_or_a_mapping(builds, reply, not_equals, holds):
+    for build in builds.values():
+        BUILDS[build].replies = {("REPLY",): reply}
+    result, _ = run(builds, [{"command": ["REPLY"], "expect": {"not_equals": not_equals}}])
+
+    assert (result.status.value == "PASS") is holds, result.summary
+
+
 @pytest.mark.parametrize(("reply", "holds"), [(None, True), (b"", False), (0, False)])
 def test_an_expect_equal_to_null_holds_for_a_null_reply(builds, reply, holds):
     # As in a proposed test for valkey-io/valkey#4424, which validation refused.

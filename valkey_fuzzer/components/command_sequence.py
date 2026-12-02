@@ -57,10 +57,12 @@ _COMPARE_MODES = ("equal", "unordered", "unordered-pairs", "json", "skip")
 _MAX_NODES = 6
 
 # The predicates of valkey.action.command; ``equals`` also takes a list or a mapping, compared as JSON data, or
-# null, a null reply.
+# null, a null reply, and ``not_equals`` a list or a mapping too (the walk's test of valkey-search#1766 expected
+# a cursor reply to no longer be a page of ids, and validation refused the list).
 _SEQUENCE_EXPECT = {
     **PREDICATE_FIELDS,
     "equals": optional((str, int, float, bool, list, dict), allow_none=True),
+    "not_equals": optional((str, int, float, bool, list, dict)),
     "error": optional((bool, str)),
 }
 _SEQUENCE_COMMAND = mapping_of(
@@ -703,6 +705,8 @@ def _sequence_matches(expect: Optional[Mapping[str, Any]], record: Mapping[str, 
         )
     if expect is not None and isinstance(expect.get("equals"), (list, dict)):
         return "reply" in record and canonical_json(record["reply"]) == canonical_json(expect["equals"])
+    if expect is not None and isinstance(expect.get("not_equals"), (list, dict)):
+        return "reply" in record and canonical_json(record["reply"]) != canonical_json(expect["not_equals"])
     return _matches(expect, record.get("reply"), record.get("error"))
 
 
