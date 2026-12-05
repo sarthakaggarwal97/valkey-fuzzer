@@ -424,3 +424,19 @@ def test_a_build_without_valkey_benchmark_leaves_the_load_untested(tmp_path):
     spec = resolved(ComponentSpec(role=ComponentRole.WORKLOAD, use="valkey.workload.benchmark", id="busy", config={}))
     result = BenchmarkWorkload().start(fake_context(handle), spec)
     assert result.status is ComponentStatus.ERROR and "no valkey-benchmark beside the build" in result.summary
+
+
+def test_the_benchmark_workload_finds_a_redis_era_builds_tool_by_its_servers_prefix(tmp_path):
+    # The walk's redis/redis#12986: the build ships redis-benchmark beside redis-server, and the workload's
+    # ERROR dropped every test of the merge, so nothing of it ran.
+    from valkey_fuzzer.components.workloads import BenchmarkWorkload
+
+    handle = _BenchmarkHandle(str(tmp_path))
+    os.rename(tmp_path / "bin" / "valkey-benchmark", tmp_path / "bin" / "redis-benchmark")
+    handle.binary = lambda instance_id: os.path.join(str(tmp_path), "bin", "redis-server")
+    spec = resolved(ComponentSpec(role=ComponentRole.WORKLOAD, use="valkey.workload.benchmark", id="busy", config={}))
+    context = fake_context(handle)
+    workload = BenchmarkWorkload()
+    assert workload.start(context, spec).status is ComponentStatus.PASS
+    assert wait_until(lambda: (tmp_path / "args").exists())
+    assert workload.stop(context, spec).status is ComponentStatus.PASS

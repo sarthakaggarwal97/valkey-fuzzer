@@ -59,6 +59,7 @@ from .keyspace import batches
 from .polling import StoppableThread, paced_loop, poll_until, stop_or_error
 from .registration import component_registration
 from .schemas import FLAG, INTEGER, LIST, MAPPING, NUMBER, TEXT, declared, mapping_of, nullable, optional
+from .tools import sibling_tool
 
 LEDGER_EVIDENCE = "valkey.workload.ledger"
 OPERATIONS = ("set", "del", "get", "rename", "lrange", "lindex")
@@ -695,7 +696,9 @@ class BenchmarkWorkload:
         self._starts: dict[str, int] = {}
 
     def _command(self, handle: Any, instance: Any, config: Mapping[str, Any]) -> list[str]:
-        tool = os.path.join(os.path.dirname(handle.binary(instance.instance_id)), "valkey-benchmark")
+        # A redis-era build ships redis-benchmark (the walk's redis/redis#12986: every bench run errored and
+        # the merge was tested by nothing), so the tool is found by the server's prefix, as tools.py finds its.
+        tool = sibling_tool(handle.binary(instance.instance_id), "valkey-benchmark")
         return [
             tool, "-h", instance.host, "-p", str(instance.port), "-c", str(config["clients"]),
             "-P", str(config["pipeline"]), "-l", "-q", *[str(item) for item in config["command"]],
