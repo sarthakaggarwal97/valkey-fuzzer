@@ -34,6 +34,7 @@ from .references import (
     EnvironmentReference,
     EnvironmentReferenceError,
     parse_environment_reference,
+    references_from_data,
 )
 from .registrations import DeploymentProviderRegistration
 from .schema import (
@@ -357,7 +358,9 @@ def with_planned_instances(plan: ExecutionPlan, registration: DeploymentProvider
             f"the plan records instances that deployment provider {registration.provider_id!r} "
             "no longer plans for its deployment (its defaults or planning changed); recompile the scenario"
         )
-    return replace(plan, instances=planned)
+    # An unresolved reference in the deployment (a module's path, say) flows into the planned configs; plain
+    # data serializes it as its marker, which the plan's freeze would refuse, so decode it back.
+    return replace(plan, instances=references_from_data(planned))
 
 
 def validate_plan_environment(plan: ExecutionPlan, catalog: Catalog) -> None:

@@ -27,6 +27,7 @@ from valkey_fuzzer.deployment.local.server_config import (
 from valkey_fuzzer.deployment.local.validation.check import adapt_validation_config
 from valkey_fuzzer.deployment.local.validation.config import validation_config_from_document
 from valkey_fuzzer.plan import InstanceSelector, StartupOverlay
+from valkey_fuzzer.references import EnvironmentReference
 from valkey_fuzzer.runner import RunnerError
 
 
@@ -192,6 +193,22 @@ def test_instances_start_with_exactly_the_effective_config_the_plan_records(tmp_
     instances["valkey-0"]["server_config"]["appendfsync"] = "no"
     with pytest.raises(RunnerError, match="no longer plans"):
         runtime.validate_plan(type(plan).from_data({**to_plain_data(plan), "instances": instances}))
+
+
+def test_a_deployment_reference_compiles_into_the_planned_instances_unresolved():
+    # A module loaded through {$ref: artifacts.module.path} flows into the planned instance configs; the
+    # compiler must keep it a typed reference there, not refuse its serialized marker.
+    runtime = valkey_service()
+    scenario = _scenario(
+        {"mode": "standalone", "server_config": {"loadmodule": {"$ref": "artifacts.module.path"}}},
+        appendfsync="always",
+    )
+    scenario["artifacts"] = {"module": {"use": "valkey.artifact.local-module", "with": {"path": "/opt/libjson.so"}}}
+    plan = runtime.compile(scenario)
+    loaded = plan.instances["valkey-0"]["server_config"]["loadmodule"]
+    assert isinstance(loaded, EnvironmentReference) and loaded.path == "artifacts.module.path"
+    # The plan round-trips through its serialized form, as a replay reads it.
+    assert to_plain_data(type(plan).from_data(to_plain_data(plan))) == to_plain_data(plan)
 
 
 @pytest.mark.parametrize("overlay", [None, {"appendonly": "yes", "appendfsync": "everysec"}])
