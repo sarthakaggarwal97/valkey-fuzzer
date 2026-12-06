@@ -233,6 +233,20 @@ def test_two_sanitizer_findings_in_different_functions_are_two_causes(tmp_path):
     assert causes["FindRecord"] == "AddressSanitizer: heap-use-after-free in FindRecord"
 
 
+def test_a_sanitizer_report_naming_its_own_machinery_falls_back_to_the_bare_finding():
+    # An ASan SEGV caught in a libc interceptor names a sanitizer frame (__sanitizer/__interceptor), the same
+    # for every build, so "SEGV in __sanitizer" and the same crash with no SUMMARY line were two causes and
+    # two walk issues for valkey-cli --test_hint (fuzzer-walk #94 and #266). Both are the bare finding now.
+    machinery = [
+        "==16108==ERROR: AddressSanitizer: SEGV on unknown address 0x000000000000",
+        "    #0 0x5f internal_strlen",
+        "    #1 0x5f __interceptor_puts",
+        "SUMMARY: AddressSanitizer: SEGV (/lib/x86_64-linux-gnu/libasan.so.8+0x8a3a4) in __sanitizer::internal_strlen",
+    ]
+    assert crash_cause(machinery) == "AddressSanitizer: SEGV"
+    assert crash_cause(machinery[:1]) == "AddressSanitizer: SEGV"
+
+
 def _signature(experiment, liveness, failing=None):
     """The failure signature of a run of ``experiment`` with this ``liveness`` result and ``failing`` components."""
 

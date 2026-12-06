@@ -101,6 +101,12 @@ _ABORT_MACHINERY = re.compile(r"^(pthread_kill|raise|gsignal|abort|__assert\w*)$
 # src/socket.c:511:15 in connBlock"), never a leak's allocation count ("leaked in 11 allocation(s)").
 _SANITIZER_FUNCTION = re.compile(r"SUMMARY: \w*Sanitizer: .* in ([A-Za-z_]\w*)")
 
+# The sanitizer's own machinery: an interceptor or runtime frame (__interceptor_puts, __sanitizer::...,
+# internal_strlen, __asan_memcpy) is the same for every build and is not where the bug is. A SEGV caught
+# in one made "SEGV in __sanitizer" one cause and the same crash without a SUMMARY line another (fuzzer-walk
+# #94 and #266): fall back to the bare sanitizer finding so both are one cause.
+_SANITIZER_MACHINERY = re.compile(r"^(__interceptor|__sanitizer|__asan|__tsan|__lsan|internal_)")
+
 
 def crash_cause(lines: Sequence[str]) -> str:
     """What caused the crash whose report ``lines`` hold (see ``_CRASH_CAUSES``), a signal or a sanitizer's
@@ -122,7 +128,7 @@ def crash_cause(lines: Sequence[str]) -> str:
                     # Without the function, every use-after-free is one cause, so two different bugs share
                     # a failure signature and a walk's issue.
                     summary = next(filter(None, map(_SANITIZER_FUNCTION.search, lines)), None)
-                    if summary is not None:
+                    if summary is not None and not _SANITIZER_MACHINERY.match(summary.group(1)):
                         return f"{match.group(1)} in {summary.group(1)}"
                 return match.group(1)
     match = LOG_LINE.match(lines[0])
