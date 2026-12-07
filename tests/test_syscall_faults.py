@@ -416,6 +416,25 @@ def test_the_benchmark_workload_loads_each_target_with_its_build_and_starts_one_
     ]
 
 
+def test_the_benchmark_workload_takes_a_numeric_command_argument_and_sends_it_as_text(tmp_path):
+    # The walk's valkey-search#1029: a proposed HSET load carried an integer field value, validation
+    # refused it (command[5] must be a string, got int), and the merge was declined untested.
+    from valkey_fuzzer.components.workloads import BenchmarkWorkload
+
+    handle = _BenchmarkHandle(str(tmp_path))
+    spec = resolved(
+        ComponentSpec(
+            role=ComponentRole.WORKLOAD,
+            use="valkey.workload.benchmark",
+            id="busy",
+            config={"instances": "primary", "command": ["HSET", "h", "f", 5]},
+        )
+    )
+    workload = BenchmarkWorkload()
+    command = workload._command(handle, handle.instances[0], spec.config)
+    assert command[-4:] == ["HSET", "h", "f", "5"]
+
+
 def test_a_build_without_valkey_benchmark_leaves_the_load_untested(tmp_path):
     from valkey_fuzzer.components.workloads import BenchmarkWorkload
 

@@ -763,7 +763,10 @@ _BENCHMARK_FIELDS = {
     "instances": ConfigField(str, default="primary"),
     "clients": ConfigField(int, default=32, minimum=1, maximum=1000),
     "pipeline": ConfigField(int, default=1, minimum=1, maximum=1000),
-    "command": ConfigField(list, default=lambda: ["PING"], items=ConfigField(str)),
+    # Numbers too, as a tool run's args: _command sends each argument as str(item) (the walk's
+    # valkey-search#1029: a proposed HSET load carried an integer field value, and validation
+    # refused it, declining the merge).
+    "command": ConfigField(list, default=lambda: ["PING"], items=ConfigField((str, int, float))),
 }
 
 
