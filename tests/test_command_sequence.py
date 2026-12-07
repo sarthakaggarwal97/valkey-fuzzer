@@ -2590,6 +2590,34 @@ def test_the_parents_data_need_not_load_when_the_merge_changes_what_a_write_make
         assert result.status.value == "PASS", result.summary
 
 
+def test_a_marked_read_or_raw_step_reaching_the_change_does_not_break_the_compat_check(builds, monkeypatch):
+    # The walk dropped 70 tests across 24 merges with "action.run: IndexError: list index out of range": a
+    # marked read or raw step that reached the change has no command words, and changed_write asked
+    # _categories for words[0] of an empty list.
+    monkeypatch.setattr(checks, "SYNC_TIMEOUT_S", 0.2)
+
+    def digest(server):
+        if server.build is BUILDS[builds["parent"]]:
+            return b"d1" if ("SET", "k", "v") in server.sent else b"empty"
+        if server.files.get("dump.rdb") == b"RDB" or any(sent[0] == "REPLICAOF" for sent in server.sent):
+            return b"d1"
+        return b"d1" if ("SET", "k", "v") in server.sent else b"empty"
+
+    _replicating(digest)
+    _saving(BUILDS[builds["parent"]])
+    BUILDS[builds["candidate"]].replies[b"PING\r\n"] = b"pong-new"
+    BUILDS[builds["parent"]].replies[b"PING\r\n"] = b"pong-old"
+    commands = [
+        {"command": ["SET", "k", "v"]},
+        {"raw": "PING\r\n", "expect_difference": True},
+    ]
+    result, value = run(builds, commands, checks={"compat": True})
+
+    compat = _check(value, "compat")
+    assert (compat["load"]["outcome"], compat["sync"]["outcome"]) == ("pass", "pass"), compat
+    assert result.status.value == "PASS", result.summary
+
+
 @pytest.mark.parametrize(("categories", "outcome"), [([b"@write", b"@string"], "skipped"), ([b"@read"], "fail")])
 def test_a_load_the_merge_hardens_to_refuse_is_skipped_not_a_crash(builds, monkeypatch, categories, outcome):
     # As in the walk's test of valkey-io/valkey#4381 (fuzzer#79, #80): the parent accepts a malformed stream

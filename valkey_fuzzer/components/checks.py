@@ -1348,7 +1348,8 @@ class _Checks:
         what the candidate never makes (a negative expire it refuses to write, and drops when it loads one)."""
 
         for index in command_sequence.compare(self.commands, self.base, parent)[0]:
-            if "@write" in (_categories(parent, self.words[index]) or ()):
+            # A marked read, raw bytes, or restart has no command words, and no categories to ask for.
+            if self.words[index] and "@write" in (_categories(parent, self.words[index]) or ()):
                 return f"command {index} ({command_sequence.step_text(self.commands[index])})"
         return ""
 
