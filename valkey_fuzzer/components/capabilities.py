@@ -68,6 +68,9 @@ _UNSUPPORTED_PATTERNS = (
     "Invalid argument",
     "argument must be",
     "Unrecognized",
+    # A module config no loaded module consumes: the server exits with "Unused Module Configuration: <name>"
+    # and "Module Configuration detected without loadmodule directive or no ApplyConfig call: aborting".
+    "Unused Module Configuration",
 )
 
 _PROBE_FIELDS = {

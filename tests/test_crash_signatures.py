@@ -396,6 +396,10 @@ REJECTED = (
 )
 EINVAL = "# Failed to set the CPU affinity of the IO threads: Invalid argument"
 SOCKET_IN_USE = "# Failed opening Unix socket: bind: Address already in use"
+UNUSED_MODULE = (
+    "# Unused Module Configuration: search.use-coordinator\n# Module Configuration detected without "
+    "loadmodule directive or no ApplyConfig call: aborting"
+)
 
 
 @pytest.mark.parametrize(
@@ -405,13 +409,17 @@ SOCKET_IN_USE = "# Failed opening Unix socket: bind: Address already in use"
         # A crash report stands over a line an unsupported option would print: this one was a SKIP.
         (f'echo "{EINVAL}"; echo "{OVERFLOW}" >&2; exit 1', "FAIL", f"probe server crashed: {OVERFLOW}"),
         (f'printf "{REJECTED}\\n"; exit 1', "SKIP", "build rejects startup configuration"),
+        # A module config no loaded module consumes: a probe with a module's config and without its module
+        # (an old module that lacks the option, a parent probed without modules) was an ERROR, and six
+        # valkey-search merges dropped every test on it.
+        (f'printf "{UNUSED_MODULE}\\n"; exit 1', "SKIP", "build rejects startup configuration"),
         (f'echo "{SOCKET_IN_USE}"; exit 1', "ERROR", "probe server exited"),
         # A server that reported a crash and then hung (a crash handler stuck), and one that only hung.
         (f'echo "{OVERFLOW}" >&2; exec sleep 5', "FAIL", f"probe server crashed: {OVERFLOW}"),
         ("exec sleep 5", "ERROR", "probe server failed: private server did not become ready"),
     ],
-    ids=["sanitizer-report", "after-an-errno-warning", "rejected-option", "socket-in-use", "hung-after-a-report",
-         "hung"],
+    ids=["sanitizer-report", "after-an-errno-warning", "rejected-option", "unused-module-config", "socket-in-use",
+         "hung-after-a-report", "hung"],
 )  # fmt: skip
 def test_a_probe_server_that_crashes_as_it_starts_is_a_crash_and_one_that_cannot_start_is_not(
     tmp_path, real_start, status, summary
