@@ -1280,6 +1280,19 @@ def test_a_reply_that_changes_with_the_encoding_is_a_variant_mismatch(builds):
     )
 
 
+def test_variants_leave_a_busy_reply_alone(builds):
+    # As in the walk's test of valkey-io/valkey#4803 (fuzzer#269): with busy-reply-threshold set and a slow
+    # script left running on another connection, whether a command replies BUSY or its real reply depends only
+    # on whether the script was still on the CPU when the command arrived.
+    busy = Error("BUSY Valkey is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE.")
+    for build in BUILDS.values():
+        build.replies = {("PING",): lambda server: busy if _encodings_off(server) else b"PONG"}
+    result, value = run(builds, [{"command": ["PING"]}], checks={"variants": True})
+
+    assert result.status.value == "PASS", result.summary
+    assert _check(value, "variants")["encodings"] == {"outcome": "pass"}
+
+
 @pytest.mark.parametrize(
     "command",
     [

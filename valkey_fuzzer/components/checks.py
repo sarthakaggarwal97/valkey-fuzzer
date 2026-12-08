@@ -593,6 +593,13 @@ def _shape(record: Optional[Mapping[str, Any]], command: str = "", protocol: boo
     return canonical_json(reply)
 
 
+def _busy(record: Optional[Mapping[str, Any]]) -> bool:
+    """Whether ``record`` is a BUSY reply: a script the sequence left running still held the server when the
+    command arrived, which only timing decides."""
+
+    return record is not None and str(record.get("error", "")).startswith("BUSY")
+
+
 def ask(side: Any, index: int, *command: Any) -> dict[str, Any]:
     """``command`` on node ``index`` of ``side``, on the checks' own connection: its record."""
 
@@ -889,6 +896,10 @@ class _Checks:
         for index in compared:
             base, mine = bases[index], mines[index]
             command = self.words[index][0]
+            # A BUSY reply says a script the sequence left running was still on the CPU when the command arrived,
+            # which only timing decides (the walk's test of valkey#4803 replayed, fuzzer#269): no mismatch.
+            if _busy(base) or _busy(mine):
+                continue
             if _shape(base, command, name == "protocol") != _shape(mine, command, name == "protocol"):
                 differences.append(
                     {
