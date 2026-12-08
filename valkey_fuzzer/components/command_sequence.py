@@ -58,11 +58,14 @@ _MAX_NODES = 6
 
 # The predicates of valkey.action.command; ``equals`` also takes a list or a mapping, compared as JSON data, or
 # null, a null reply, and ``not_equals`` a list or a mapping too (the walk's test of valkey-search#1766 expected
-# a cursor reply to no longer be a page of ids, and validation refused the list).
+# a cursor reply to no longer be a page of ids, and validation refused the list). ``contains`` as well: an item
+# of an array reply (the walk's test of valkey-search#1778 expected an FT.HYBRID reply to carry a document's
+# fields, and validation refused the list).
 _SEQUENCE_EXPECT = {
     **PREDICATE_FIELDS,
     "equals": optional((str, int, float, bool, list, dict), allow_none=True),
     "not_equals": optional((str, int, float, bool, list, dict)),
+    "contains": optional((str, int, float, bool, list, dict)),
     "error": optional((bool, str)),
 }
 _SEQUENCE_COMMAND = mapping_of(
@@ -707,6 +710,10 @@ def _sequence_matches(expect: Optional[Mapping[str, Any]], record: Mapping[str, 
         return "reply" in record and canonical_json(record["reply"]) == canonical_json(expect["equals"])
     if expect is not None and isinstance(expect.get("not_equals"), (list, dict)):
         return "reply" in record and canonical_json(record["reply"]) != canonical_json(expect["not_equals"])
+    if expect is not None and isinstance(expect.get("contains"), (list, dict)):
+        wanted = canonical_json(expect["contains"])
+        reply = record.get("reply")
+        return isinstance(reply, list) and any(canonical_json(item) == wanted for item in reply)
     return _matches(expect, record.get("reply"), record.get("error"))
 
 

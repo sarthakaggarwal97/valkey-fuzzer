@@ -355,6 +355,25 @@ def test_an_expect_not_equal_takes_a_list_or_a_mapping(builds, reply, not_equals
     assert (result.status.value == "PASS") is holds, result.summary
 
 
+@pytest.mark.parametrize(
+    ("reply", "contains", "holds"),
+    [
+        # As in the proposed test for valkey-search#1778, which validation refused: the FT.HYBRID reply must
+        # carry the document's fields among its items.
+        ([b"doc", [b"f", b"v"]], ["f", "v"], True),
+        ([b"doc", [b"f", b"w"]], ["f", "v"], False),
+        (b"doc", ["f", "v"], False),
+        ([{b"f": b"v"}], {"f": "v"}, True),
+    ],
+)
+def test_an_expect_contains_takes_a_list_or_a_mapping_as_an_item(builds, reply, contains, holds):
+    for build in builds.values():
+        BUILDS[build].replies = {("REPLY",): reply}
+    result, _ = run(builds, [{"command": ["REPLY"], "expect": {"contains": contains}}])
+
+    assert (result.status.value == "PASS") is holds, result.summary
+
+
 @pytest.mark.parametrize(("reply", "holds"), [(None, True), (b"", False), (0, False)])
 def test_an_expect_equal_to_null_holds_for_a_null_reply(builds, reply, holds):
     # As in a proposed test for valkey-io/valkey#4424, which validation refused.
