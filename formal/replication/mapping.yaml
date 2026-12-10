@@ -207,12 +207,13 @@ constants:
   MaxIds: {value: 5, why: "As MaxWrites."}
   MaxCrashes: {max_of: [crashes], at_least: 1}
   MaxSwitches: {max_of: [switches], at_least: 1}
-  # The claims hold over one channel. The trace header records each node's
-  # dual-channel-replication-enabled (valkey.observer.trace config_keys), so a
-  # dual-channel run is outside the claim: a violation there (fuzzer issue
-  # #133) is reported, not held against the run.
+  # The claims hold over one channel and, since valkey-io/valkey#5423, over
+  # two (holds_when is AdoptOnLoad = TRUE alone). The trace header still
+  # records each node's dual-channel-replication-enabled
+  # (valkey.observer.trace config_keys), so the model checks a run with the
+  # channel the run had.
   DualChannel: {config: dual-channel-replication-enabled, equals: "yes"}
-  AdoptOnLoad: {value: "FALSE", why: "Valkey as it is (fuzzer issue #133)."}
+  AdoptOnLoad: {value: "TRUE", why: "Valkey since valkey-io/valkey#5423: replicaSetupAfterRdbLoad adopts the snapshot's ID and offset when the load ends before +CONTINUE (the fix of fuzzer issue #133)."}
 
 scenario:
   # No control's counterexample takes Crash: each is a sequence of syncs,
