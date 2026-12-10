@@ -10,18 +10,28 @@ summary: >-
   and an RDB file, that could continue the same replication ID agree on the
   data at every offset both reach, and a streaming replica holds a prefix of
   its primary's history at the same offsets. In Valkey as it is this holds
-  over one channel (dual-channel-replication-enabled no, the default) through
-  partial and full resyncs, backlog trimming and freeing, promotion and
-  REPLICAOF in any order, failed loads, and a restart from an RDB file. Over
-  two channels it does not: a dual-channel replica whose snapshot finishes
-  loading before +CONTINUE keeps its old ID and offset, and promoted then, it
-  continues a former replica on data that is not that history (fuzzer issue
-  #133, negative control keep_old_id_on_load); dual-channel.cfg checks that
-  the fix (AdoptOnLoad = TRUE) restores it.
+  over one channel (dual-channel-replication-enabled no, the default) and,
+  since valkey-io/valkey#5423, over two, through partial and full resyncs,
+  backlog trimming and freeing, promotion and REPLICAOF in any order, failed
+  loads, and a restart from an RDB file. A dual-channel replica whose
+  snapshot finishes loading before +CONTINUE adopts the snapshot's ID and
+  offset at the end of the load, with a backlog right after that offset
+  (replicaSetupAfterRdbLoad, AdoptOnLoad = TRUE), and dual-channel sync runs
+  that setup before it applies the stream it buffered, so a promotion,
+  REPLICAOF or lost link in that window continues the adopted history.
+  Before the fix the replica kept its old ID and offset until +CONTINUE, and
+  promoted then, it continued a former replica on data that is not that
+  history (fuzzer issue #133); negative control keep_old_id_on_load
+  (AdoptOnLoad = FALSE) is that code.
 # Written by hand. Approved by the maintainer on 2026-11-12 as a claim under
-# AdoptOnLoad = TRUE, which Valkey does not do; back to draft on 2026-11-19:
-# the claims now say what Valkey does, and SameOffsetSameData, added for the
-# trace's samples, is new. A maintainer re-approves the claims as they stand.
+# AdoptOnLoad = TRUE, which Valkey then did not do; back to draft on
+# 2026-11-19 when holds_when was corrected to what Valkey did, with
+# SameOffsetSameData new since. Updated on 2026-12-10 for
+# valkey-io/valkey#5423 (418d7c82e0bf), which makes AdoptOnLoad = TRUE what
+# Valkey does (replicaSetupAfterRdbLoad) and sets up the replication state
+# before dual-channel sync applies its buffered stream; keep_old_id_on_load
+# is now a regression control for the code before the fix. A maintainer
+# re-approves the claims as they stand.
 status: draft
 scope:
   - file: src/replication.c
@@ -38,8 +48,10 @@ scope:
       - replicationCachePrimary
       - replicationCachePrimaryUsingMyself
       - replicationAttachToNewPrimary
+      - replicationHandlePrimaryDisconnection
       - replicaProcessPsyncReply
       - replicaAfterLoadPrimaryRDB
+      - replicaSetupAfterRdbLoad
       - dualChannelReplHandleEndOffsetResponse
       - dualChannelSyncHandlePsync
       - dualChannelSyncHandleRdbLoadCompletion
@@ -59,7 +71,7 @@ properties:
       replica streaming or holding a cached primary, a secondary ID with a
       backlog to serve it, an RDB file with replication info) name the same
       data set at every offset both reach.
-    holds_when: {DualChannel: false, AdoptOnLoad: false}
+    holds_when: {AdoptOnLoad: true}
     negative_controls: [keep_old_id_on_load, keep_id_without_backlog, no_shift_on_promotion, save_info_without_primary]
     conform:
       excluded: >-
@@ -76,7 +88,7 @@ properties:
     statement: >-
       A replica streaming from its primary holds a prefix of the primary's
       history, at the same offsets.
-    holds_when: {DualChannel: false, AdoptOnLoad: false}
+    holds_when: {AdoptOnLoad: true}
     negative_controls: [no_second_offset_check]
     conform:
       excluded: >-
@@ -95,20 +107,31 @@ properties:
       the same offset hold the same data set: OneHistoryPerId at equal
       offsets, which is what a run's samples show (each node's master_replid,
       master_repl_offset and DEBUG DIGEST, read in one transaction).
-    holds_when: {DualChannel: false, AdoptOnLoad: false}
+    holds_when: {AdoptOnLoad: true}
     negative_controls: [write_without_offset]
     conform: true
 assumptions:
   - >-
-    Dual-channel replication is off (DualChannel = FALSE,
-    dual-channel-replication-enabled no, the default), and a replica whose
-    dual-channel snapshot loads before +CONTINUE keeps its old replication ID
-    and offset until +CONTINUE (AdoptOnLoad = FALSE), as Valkey does:
-    replicaAfterLoadPrimaryRDB skips that step while the main channel has no
-    answer, yet creates the backlog after the old offset, so with dual channel
-    on, a promotion in that window, or after the sync then fails, shifts the
-    old ID onto the new data (fuzzer issue #133). With the fix (AdoptOnLoad =
-    TRUE, dual-channel.cfg) both properties hold over two channels too.
+    A dual-channel replica whose snapshot loads before +CONTINUE adopts the
+    snapshot's replication ID and offset at the end of the load, with a
+    backlog right after that offset (AdoptOnLoad = TRUE), as Valkey does
+    since valkey-io/valkey#5423: replicaAfterLoadPrimaryRDB runs
+    replicaSetupAfterRdbLoad when the RDB channel is at RDB_LOADED.
+    AdoptOnLoad = FALSE is the code before the fix, which kept the old ID
+    and offset until +CONTINUE yet created the backlog after the old offset,
+    so a promotion in that window, or after the sync then failed, shifted
+    the old ID onto the new data (fuzzer issue #133, negative control
+    keep_old_id_on_load).
+  - >-
+    Dual-channel sync sets up the replication state before it applies the
+    stream it buffered while loading (dualChannelSyncSuccess runs
+    replicaSetupAfterRdbLoad first), so the buffered entries go into the new
+    backlog like the rest of the stream: the model applies them with Stream
+    steps after the sync's step, and a promotion, REPLICAOF or lost link
+    while Valkey applies them (clients are served then, and
+    replicationHandlePrimaryDisconnection aborts the transfer) is Promote,
+    Follow or Disconnect after some Stream steps, on the adopted ID at the
+    offset applied so far.
   - The network may drop a link at any time but does not corrupt or reorder the bytes of one link.
   - A crash loses memory and links; the RDB file survives, and the node restarts in its role.
   - An operator may promote any replica and re-point any node to any primary, in any order.
@@ -122,7 +145,10 @@ bounds:
 exclusions:
   - Chained replication (a replica of a replica) and its disconnectReplicas calls.
   - Writable replicas, and writes that a module or an expiry makes on a replica.
-  - AOF; a restart from it restores no replication ID, as a save without replication info does here.
+  - >-
+    AOF, including when a sync restarts it and whether the sync's RDB file
+    becomes its base: a restart from an AOF restores no replication ID, as a
+    save without replication info does here.
   - Expired keys deleted while loading an RDB file, which a primary feeds into its new backlog.
   - "The stream's bytes, SELECT and PING: one write is one offset."
   - PSYNC FAILOVER (the FAILOVER command) and cluster-bus failover, for which Promote stands.
