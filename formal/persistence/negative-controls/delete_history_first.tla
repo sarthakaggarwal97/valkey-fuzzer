@@ -1,7 +1,7 @@
 -------------------- MODULE delete_history_first --------------------
-(* Mutation of model.tla: the files the new manifest will not name are     *)
-(* deleted before it is written, so a kill between them leaves the old     *)
-(* manifest naming deleted files.                                          *)
+(* Mutation of model.tla: the files the new manifest will not name are      *)
+(* deleted before it is written, so a kill between them leaves the old      *)
+(* manifest naming deleted files.                                           *)
 EXTENDS model
 
 MutantDeleteFirst ==
@@ -9,7 +9,7 @@ MutantDeleteFirst ==
     /\ present' = present \cap {newBase, cur}
     /\ done' = "deleted"
     /\ UNCHANGED <<data, buf, state, content, man, cur, child, snap, newBase, rdb, next, ackedOn,
-                   writes, crashes, switches, rewrites>>
+                   inflight, inflightFile, writes, crashes, switches, rewrites>>
 
 MutantPersistManifest ==
     /\ done = "deleted"
@@ -19,11 +19,11 @@ MutantPersistManifest ==
     /\ child' = "none"
     /\ newBase' = 0
     /\ snap' = <<>>
-    /\ UNCHANGED <<data, buf, present, content, cur, rdb, next, ackedOn, writes, crashes,
-                   switches, rewrites>>
+    /\ UNCHANGED <<data, buf, present, content, cur, rdb, next, ackedOn, inflight, inflightFile,
+                   writes, crashes, switches, rewrites>>
 
 MutantNext ==
-    \/ Write \/ Flush
+    \/ Write \/ Flush \/ OffloadFlush \/ OffloadDone
     \/ StartRewrite \/ RenameBase \/ MutantDeleteFirst \/ MutantPersistManifest \/ RewriteFails
     \/ StopAof \/ StartAof \/ StartSave \/ SaveDone \/ Crash
     \/ Idle
