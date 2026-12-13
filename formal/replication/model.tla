@@ -25,11 +25,16 @@
 (* Dual-channel full sync (DualChannel): the primary forks a snapshot at   *)
 (* an offset ($ENDOFF), the replica asks on its main channel to continue   *)
 (* from that offset, buffers the stream, and loads the snapshot. The two   *)
-(* finish in either order. When the load finishes first, Valkey keeps the  *)
-(* replica's old ID and offset, with a new backlog after that offset,      *)
-(* until +CONTINUE arrives (replicaAfterLoadPrimaryRDB; fuzzer issue       *)
-(* #133). AdoptOnLoad = TRUE models the fix that adopts the snapshot's ID  *)
-(* and offset when the load ends.                                          *)
+(* finish in either order. When the load finishes first, Valkey adopts     *)
+(* the snapshot's ID and offset at the end of the load, with a backlog     *)
+(* right after that offset, before +CONTINUE arrives                       *)
+(* (replicaSetupAfterRdbLoad, PR #5423): AdoptOnLoad = TRUE. AdoptOnLoad   *)
+(* = FALSE models the code before that fix, which kept the replica's old   *)
+(* ID and offset until +CONTINUE (fuzzer issue #133). The setup also runs  *)
+(* before the buffered stream is applied, so the buffered entries are      *)
+(* Stream steps after the sync's step: a promotion, REPLICAOF or lost      *)
+(* link while Valkey applies them is Promote, Follow or Disconnect after   *)
+(* some Streams.                                                           *)
 (*                                                                         *)
 (* Faults: links drop at any time, nodes crash and restart from their RDB  *)
 (* file, a load can fail, the backlog drops old entries, and an operator   *)
@@ -50,8 +55,9 @@ CONSTANTS
     MaxSwitches,  \* promotions and REPLICAOF changes
     DualChannel,  \* dual-channel-replication-enabled on every node
     AdoptOnLoad   \* TRUE: a dual-channel replica adopts the snapshot's ID and
-                  \* offset when the load ends; FALSE: Valkey keeps its old ones
-                  \* until +CONTINUE
+                  \* offset when the load ends, as Valkey does since PR #5423
+                  \* (replicaSetupAfterRdbLoad); FALSE: the code before, which
+                  \* kept its old ones until +CONTINUE (fuzzer issue #133)
 
 First == CHOOSE n \in Nodes : TRUE  \* the node that starts as the primary
 None == 0  \* no replication ID: clearReplicationId2 writes forty '0's
@@ -274,8 +280,10 @@ DualContinueEarly(r) ==
     /\ UNCHANGED <<role, primaryOf, cached, data, off, replid, replid2, secondOff, backlog,
                    rdb, nextId, writes, crashes, switches>>
 
-\* The load ends after +CONTINUE (dualChannelSyncSuccess): the replica takes
-\* the snapshot, its ID and offset, and streams the buffered entries.
+\* The load ends after +CONTINUE (dualChannelSyncHandleRdbLoadCompletion into
+\* dualChannelSyncSuccess): the replica takes the snapshot, its ID and offset,
+\* with a backlog right after it (replicaSetupAfterRdbLoad runs before the
+\* buffered entries are applied), and then streams the buffered entries (Stream).
 DualLoadContinued(r) ==
     /\ link[r] = "rdbContinued"
     /\ data' = [data EXCEPT ![r] = snap[r].data]
@@ -291,8 +299,10 @@ DualLoadContinued(r) ==
 
 \* The load ends before +CONTINUE (replicaAfterLoadPrimaryRDB with the RDB
 \* channel's state at RDB_LOADED): the cached primary and the old backlog are
-\* gone, replid2 is cleared, and a backlog is created. Valkey keeps the old ID
-\* and offset until +CONTINUE, so that backlog starts after the old offset.
+\* gone, replid2 is cleared, and a backlog is created. Since PR #5423 Valkey
+\* adopts the snapshot's ID and offset now (replicaSetupAfterRdbLoad), so the
+\* backlog starts after the snapshot's offset; before, it kept the old ID and
+\* offset until +CONTINUE, with the backlog after the old offset (#133).
 DualLoadFirst(r) ==
     /\ link[r] = "rdb"
     /\ data' = [data EXCEPT ![r] = snap[r].data]
@@ -309,7 +319,9 @@ DualLoadFirst(r) ==
     /\ UNCHANGED <<role, primaryOf, rdb, snap, nextId, writes, crashes, switches>>
 
 \* +CONTINUE after the load (dualChannelSyncHandlePsync): the replica takes the
-\* snapshot's ID and offset. Refused, the sync is aborted with the snapshot loaded.
+\* snapshot's ID and offset (under AdoptOnLoad they were adopted at the load's
+\* end already). Refused, the sync is aborted with the snapshot loaded, and
+\* under AdoptOnLoad the adopted ID, offset and backlog stay.
 DualContinueLate(r) ==
     LET p == primaryOf[r] IN
     /\ link[r] = "loaded"
