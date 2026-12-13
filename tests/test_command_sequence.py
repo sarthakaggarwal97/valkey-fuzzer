@@ -2206,7 +2206,7 @@ _ACL_SEQUENCE = [{"command": ["SET", "k", "v"]}, {"command": ["GET", "k"]}, {"co
 
 def _enforcing_acls(wrong=()):
     """Every build answers COMMAND INFO and GETKEYS for SET k v, GET k, and PING, and refuses each as the default
-    user's last ACL rule says; the commands in ``wrong`` the other way."""
+    user's last ACL rule says; once a rule is set, the commands in ``wrong`` the other way."""
 
     def answer(name, reply):
         def respond(server):
@@ -2214,7 +2214,7 @@ def _enforcing_acls(wrong=()):
             refused = any(part[1:].encode() in _CATEGORIES[name] for part in rule if part.startswith("-")) or (
                 "resetkeys" in rule and name != "PING"
             )
-            if refused != (name in wrong):
+            if refused != (bool(rule) and name in wrong):
                 return Error(f"NOPERM User default has no permissions to run the '{name.lower()}' command")
             return reply
 
@@ -2260,6 +2260,26 @@ def test_a_command_run_against_its_rule_or_refused_by_none_fails(builds, wrong, 
     (found,) = result.diagnostics["commands"]
     assert found["command"] == command
     assert _check(value, "acl")["outcome"] == "fail"
+
+
+def test_a_noperm_the_unrestricted_run_replied_is_no_overreach(builds):
+    # The walk's test of valkey-io/valkey#3964 (fuzzer#272): usercall.call_with_user_flag runs SET as the module's
+    # own user, whose ACL the sequence had denied SET; its NOPERM comes whatever the default user's rule says, so
+    # it says nothing about the rule the check set.
+    _enforcing_acls()
+    for build in BUILDS.values():
+        build.replies[("USERCALL.DO", "x")] = Error(
+            "NOPERM User module_user has no permissions to run the 'set' command"
+        )
+        build.replies[("COMMAND", "GETKEYS", "USERCALL.DO", "x")] = Error("ERR The command has no key arguments")
+        build.replies[("COMMAND", "INFO", "USERCALL.DO")] = [[b"usercall.do", -1, [], 0, 0, 0, [b"@admin"], [], [], []]]
+    commands = [*_ACL_SEQUENCE, {"command": ["USERCALL.DO", "x"], "expect": {"error": "NOPERM"}}]
+    result, value = run(builds, commands, checks={"acl": True})
+
+    assert result.status.value == "PASS", result.summary
+    acl = _check(value, "acl")
+    assert acl["category"] == {"outcome": "pass", "user": "default +@all -@string"}
+    assert acl["keys"] == {"outcome": "pass", "user": "default +@all resetkeys ~nomatch-*"}
 
 
 def test_a_subcommand_without_categories_is_refused_with_its_denied_container(builds):

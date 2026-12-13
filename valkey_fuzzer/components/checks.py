@@ -1031,6 +1031,11 @@ class _Checks:
             index = record["index"]
             if index not in refused or record.get("unanswered") or not ("reply" in record or "error" in record):
                 continue
+            # A NOPERM the unrestricted base run replied too does not come from the check's rule: a module can run
+            # a command as a user of its own, whose ACL the rule does not touch (fuzzer#272).
+            base = command_sequence.reply_at(self.base.replies, steps[index]) or {}
+            if _NOPERM in base.get("error", "").lower():
+                continue
             error = record.get("error", "").removeprefix("ERR ")
             denied = _NOPERM in error.lower()
             found = {
