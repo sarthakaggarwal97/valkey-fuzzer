@@ -1,7 +1,7 @@
 -------------------- MODULE no_flush_before_rewrite --------------------
-(* Mutation of model.tla: a rewrite forks without first writing aof_buf    *)
-(* out, so the writes in it reach both the base's snapshot and the new     *)
-(* incremental file.                                                       *)
+(* Mutation of model.tla: a rewrite forks without first writing aof_buf     *)
+(* out, so the writes in it reach both the base's snapshot and the new      *)
+(* incremental file.                                                        *)
 EXTENDS model
 
 MutantStartRewrite ==
@@ -16,10 +16,11 @@ MutantStartRewrite ==
     /\ child' = "aof"
     /\ snap' = data
     /\ rewrites' = rewrites + 1
-    /\ UNCHANGED <<data, buf, state, content, done, newBase, rdb, ackedOn, writes, crashes, switches>>
+    /\ UNCHANGED <<data, buf, state, content, done, newBase, rdb, ackedOn, inflight, inflightFile,
+                   writes, crashes, switches>>
 
 MutantNext ==
-    \/ Write \/ Flush
+    \/ Write \/ Flush \/ OffloadFlush \/ OffloadDone
     \/ MutantStartRewrite \/ RenameBase \/ PersistManifest \/ DeleteHistory \/ RewriteFails
     \/ StopAof \/ StartAof \/ StartSave \/ SaveDone \/ Crash
     \/ Idle

@@ -8,10 +8,20 @@
 (*                                                                         *)
 (* A kill keeps what the process wrote to its files (the page cache), so   *)
 (* fsync is not modeled; what matters is the order of the writes, renames, *)
-(* manifest updates and deletions. Each step below is one event-loop pass  *)
-(* or one system call that a kill can land between:                        *)
-(*   - a write is replied to only after beforeSleep wrote aof_buf to the   *)
-(*     current incremental file (flushAppendOnlyFile);                     *)
+(* manifest updates and deletions. Each step below is one event-loop pass, *)
+(* one system call, or one bio-thread job that a kill can land between:    *)
+(*   - a write is replied to only after its data is in the current         *)
+(*     incremental file. Either beforeSleep writes aof_buf synchronously   *)
+(*     and the replies go out (flushAppendOnlyFile), or, with              *)
+(*     bio-aof-offload-enabled yes and appendfsync always on a primary,    *)
+(*     flushAppendOnlyFile hands aof_buf to a bio thread                   *)
+(*     (tryOffloadAofFlushToBio) and reply blocking holds the replies      *)
+(*     until the thread's write and fsync land and the main thread reaps   *)
+(*     the result (processAofBioFlushResult, notifyReplyBlockingProgress); *)
+(*   - while an offloaded write is in flight, an unforced flush returns    *)
+(*     and aof_buf accumulates; a forced flush (a rewrite's start,         *)
+(*     stopAppendOnly, shutdown) drains the bio worker first               *)
+(*     (bioDrainWorker), so the file's writes stay in order;               *)
 (*   - a rewrite first writes aof_buf out, opens a new incremental file    *)
 (*     and names it in the manifest, then forks the base's snapshot        *)
 (*     (rewriteAppendOnlyFileBackground, openNewIncrAofForAppend);         *)
@@ -30,7 +40,10 @@
 (* from the AOF the manifest names, which an earlier period left or none,  *)
 (* and ignores the RDB file: the writes replied to meanwhile are not       *)
 (* promised (WAITAOF counts none of them), and the documentation says to   *)
-(* wait for the rewrite.                                                   *)
+(* wait for the rewrite. Under reply blocking such replies are held and    *)
+(* released only after the rewrite; ackedOn counts a write only when a     *)
+(* reply is released with the AOF on and its data in the current file, so  *)
+(* a release the model does not count only narrows ackedOn, never Restore. *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets
 
@@ -43,7 +56,7 @@ CONSTANTS
 
 VARIABLES
     data,     \* the data set in memory: the writes applied, in order
-    buf,      \* aof_buf: writes applied and not yet written to the incremental file
+    buf,      \* aof_buf: writes applied and not yet written or handed off
     state,    \* aof_state: "off" | "wait" (AOF_WAIT_REWRITE) | "on"
     present,  \* the AOF files that exist
     content,  \* file -> the writes it holds
@@ -56,13 +69,15 @@ VARIABLES
     rdb,      \* the RDB file's data set
     next,     \* the last AOF file created
     ackedOn,  \* writes replied to while the AOF was on, since it was last turned on
+    inflight, \* the offloaded buffer on the bio thread, not yet reaped (<<>>: none)
+    inflightFile, \* the file the offloaded write targets (its fd at the handoff)
     writes,
     crashes,
     switches,
     rewrites
 
 vars == <<data, buf, state, present, content, man, cur, child, snap, done, newBase, rdb, next,
-          ackedOn, writes, crashes, switches, rewrites>>
+          ackedOn, inflight, inflightFile, writes, crashes, switches, rewrites>>
 
 Files == 1..MaxFiles
 Range(s) == {s[i] : i \in 1..Len(s)}
@@ -89,11 +104,23 @@ Restore == IF state # "off" THEN LoadAof ELSE rdb
 \* the rewrite child runs (feedAppendOnlyFile).
 Feeding == state = "on" \/ (state = "wait" /\ child = "aof")
 
-\* beforeSleep's write of aof_buf to the current file, and the replies it frees.
+\* beforeSleep's synchronous write of aof_buf to the current file, and the
+\* replies it frees. Runs only with no offloaded write in flight.
 Flushed ==
     /\ content' = IF cur # 0 /\ buf # <<>> THEN [content EXCEPT ![cur] = @ \o buf] ELSE content
     /\ ackedOn' = IF state = "on" THEN ackedOn \cup Range(buf) ELSE ackedOn
     /\ buf' = <<>>
+
+\* A forced flush (flushAppendOnlyFile(1)): drain the offloaded write in
+\* flight (bioDrainWorker, the reap releasing its replies), then write
+\* aof_buf, so everything lands in the current file in order.
+DrainFlushed ==
+    /\ content' = IF cur # 0 /\ (inflight \o buf) # <<>>
+                  THEN [content EXCEPT ![cur] = @ \o inflight \o buf] ELSE content
+    /\ ackedOn' = IF state = "on" THEN ackedOn \cup Range(inflight) \cup Range(buf) ELSE ackedOn
+    /\ buf' = <<>>
+    /\ inflight' = <<>>
+    /\ inflightFile' = 0
 
 Init ==
     /\ data = <<>>
@@ -117,6 +144,8 @@ Init ==
     /\ newBase = 0
     /\ rdb = <<>>
     /\ ackedOn = {}
+    /\ inflight = <<>>
+    /\ inflightFile = 0
     /\ writes = 0
     /\ crashes = 0
     /\ switches = 0
@@ -126,7 +155,7 @@ Init ==
 (* Clients and the event loop *)
 
 \* A client write is applied and, when the AOF is fed, queued in aof_buf; its
-\* reply waits for the next Flush.
+\* reply waits for the next flush (synchronous, or offloaded and reaped).
 Write ==
     /\ done = "none"
     /\ writes < MaxWrites
@@ -134,29 +163,65 @@ Write ==
     /\ buf' = IF Feeding THEN Append(buf, writes + 1) ELSE buf
     /\ writes' = writes + 1
     /\ UNCHANGED <<state, present, content, man, cur, child, snap, done, newBase, rdb, next,
-                   ackedOn, crashes, switches, rewrites>>
+                   ackedOn, inflight, inflightFile, crashes, switches, rewrites>>
 
 \* beforeSleep: flushAppendOnlyFile writes aof_buf, then the replies go out.
+\* With an offloaded write in flight the unforced flush returns instead, so
+\* the synchronous write never passes a pending one.
 Flush ==
     /\ done = "none"
+    /\ inflight = <<>>
     /\ buf # <<>>
     /\ Flushed
     /\ UNCHANGED <<data, state, present, man, cur, child, snap, done, newBase, rdb, next,
+                   inflight, inflightFile, writes, crashes, switches, rewrites>>
+
+\* beforeSleep under bio-aof-offload-enabled yes and appendfsync always on a
+\* primary: flushAppendOnlyFile hands aof_buf to the bio thread
+\* (tryOffloadAofFlushToBio, bioCreateAofFsyncNotifyJob) and returns. No reply
+\* is released: reply blocking holds them until the write and fsync land. Only
+\* one offloaded write is in flight at a time.
+OffloadFlush ==
+    /\ done = "none"
+    /\ buf # <<>>
+    /\ inflight = <<>>
+    /\ cur # 0
+    /\ inflight' = buf
+    /\ inflightFile' = cur
+    /\ buf' = <<>>
+    /\ UNCHANGED <<data, state, present, content, man, cur, child, snap, done, newBase, rdb, next,
+                   ackedOn, writes, crashes, switches, rewrites>>
+
+\* The bio thread writes the handed-off buffer to the file it was given and
+\* fsyncs (bioProcessAofFlushOffload); the main thread reaps the result
+\* (processAofBioFlushResult) and reply blocking releases the held replies
+\* (notifyReplyBlockingProgress). While CONFIG SET appendonly yes waits for
+\* its rewrite the durable offset is held (getAofDurableOffset), so nothing
+\* is counted acked: those writes go to the temporary incremental file and
+\* their replies leave only after the rewrite names it.
+OffloadDone ==
+    /\ inflight # <<>>
+    /\ content' = [content EXCEPT ![inflightFile] = @ \o inflight]
+    /\ ackedOn' = IF state = "on" THEN ackedOn \cup Range(inflight) ELSE ackedOn
+    /\ inflight' = <<>>
+    /\ inflightFile' = 0
+    /\ UNCHANGED <<data, buf, state, present, man, cur, child, snap, done, newBase, rdb, next,
                    writes, crashes, switches, rewrites>>
 
 -----------------------------------------------------------------------------
 (* The AOF rewrite *)
 
 \* BGREWRITEAOF, the automatic rewrite, or the one CONFIG SET appendonly yes
-\* waits for: write aof_buf out (flushAppendOnlyFile(1)), open a new
-\* incremental file (with the AOF on, name it in the manifest; while waiting, a
-\* temporary one the manifest does not name), and fork the snapshot.
+\* waits for: write aof_buf out (flushAppendOnlyFile(1), draining an offloaded
+\* write first), open a new incremental file (with the AOF on, name it in the
+\* manifest; while waiting, a temporary one the manifest does not name), and
+\* fork the snapshot.
 StartRewrite ==
     /\ state # "off"
     /\ child = "none"
     /\ rewrites < MaxRewrites
     /\ next < MaxFiles
-    /\ Flushed
+    /\ DrainFlushed
     /\ present' = present \cup {next + 1}
     /\ man' = IF state = "on" THEN [man EXCEPT !.incrs = Append(@, next + 1)] ELSE man
     /\ cur' = next + 1
@@ -175,8 +240,8 @@ RenameBase ==
     /\ newBase' = next + 1
     /\ next' = next + 1
     /\ done' = "renamed"
-    /\ UNCHANGED <<data, buf, state, man, cur, child, snap, rdb, ackedOn, writes, crashes,
-                   switches, rewrites>>
+    /\ UNCHANGED <<data, buf, state, man, cur, child, snap, rdb, ackedOn, inflight, inflightFile,
+                   writes, crashes, switches, rewrites>>
 
 \* The manifest is rewritten (temporary file, fsync, rename): the new base,
 \* and the incremental file the server appends to; the files before it become
@@ -187,7 +252,7 @@ PersistManifest ==
     /\ state' = "on"
     /\ done' = "persisted"
     /\ UNCHANGED <<data, buf, present, content, cur, child, snap, newBase, rdb, next, ackedOn,
-                   writes, crashes, switches, rewrites>>
+                   inflight, inflightFile, writes, crashes, switches, rewrites>>
 
 \* The history files are deleted (aofDelHistoryFiles), and the rewrite ends.
 DeleteHistory ==
@@ -197,33 +262,41 @@ DeleteHistory ==
     /\ done' = "none"
     /\ newBase' = 0
     /\ snap' = <<>>
-    /\ UNCHANGED <<data, buf, state, content, man, cur, rdb, next, ackedOn, writes, crashes,
-                   switches, rewrites>>
+    /\ UNCHANGED <<data, buf, state, content, man, cur, rdb, next, ackedOn, inflight, inflightFile,
+                   writes, crashes, switches, rewrites>>
 
 \* The child fails (a write error, or killed). With the AOF waiting, the
-\* temporary incremental file and aof_buf are dropped and another rewrite is
-\* scheduled; with it on, the new incremental file stays in the manifest.
+\* temporary incremental file, aof_buf and an offloaded write bound for that
+\* file are dropped (the writes stay in the data set, so the retried rewrite's
+\* snapshot holds them) and another rewrite is scheduled; with it on, the new
+\* incremental file stays in the manifest and an offloaded write lands as usual.
 RewriteFails ==
     /\ child = "aof" /\ done = "none"
     /\ child' = "none"
     /\ snap' = <<>>
     /\ present' = IF state = "wait" THEN present \ {cur} ELSE present
     /\ buf' = IF state = "wait" THEN <<>> ELSE buf
+    /\ inflight' = IF state = "wait" THEN <<>> ELSE inflight
+    /\ inflightFile' = IF state = "wait" THEN 0 ELSE inflightFile
     /\ UNCHANGED <<data, state, content, man, cur, done, newBase, rdb, next, ackedOn, writes,
                    crashes, switches, rewrites>>
 
 -----------------------------------------------------------------------------
 (* Operators and RDB *)
 
-\* CONFIG SET appendonly no (stopAppendOnly): write aof_buf out, close the file,
-\* kill a rewrite child. The manifest and its files stay. The AOF's promise ends.
+\* CONFIG SET appendonly no (stopAppendOnly): drain the offloaded write in
+\* flight, write aof_buf out (flushAppendOnlyFile(1)), close the file, kill a
+\* rewrite child. The manifest and its files stay. The AOF's promise ends.
 StopAof ==
     /\ state # "off"
     /\ done = "none"
     /\ child # "rdb"
     /\ switches < MaxSwitches
-    /\ content' = IF cur # 0 /\ buf # <<>> THEN [content EXCEPT ![cur] = @ \o buf] ELSE content
+    /\ content' = IF cur # 0 /\ (inflight \o buf) # <<>>
+                  THEN [content EXCEPT ![cur] = @ \o inflight \o buf] ELSE content
     /\ buf' = <<>>
+    /\ inflight' = <<>>
+    /\ inflightFile' = 0
     /\ state' = "off"
     /\ cur' = 0
     /\ child' = "none"
@@ -240,7 +313,7 @@ StartAof ==
     /\ state' = "wait"
     /\ switches' = switches + 1
     /\ UNCHANGED <<data, buf, present, content, man, cur, child, snap, done, newBase, rdb, next,
-                   ackedOn, writes, crashes, rewrites>>
+                   ackedOn, inflight, inflightFile, writes, crashes, rewrites>>
 
 \* BGSAVE forks a snapshot.
 StartSave ==
@@ -248,7 +321,7 @@ StartSave ==
     /\ child' = "rdb"
     /\ snap' = data
     /\ UNCHANGED <<data, buf, state, present, content, man, cur, done, newBase, rdb, next,
-                   ackedOn, writes, crashes, switches, rewrites>>
+                   ackedOn, inflight, inflightFile, writes, crashes, switches, rewrites>>
 
 \* The save is done: the temporary file, written and fsynced, is renamed to the
 \* RDB file (rdbSave).
@@ -258,12 +331,15 @@ SaveDone ==
     /\ child' = "none"
     /\ snap' = <<>>
     /\ UNCHANGED <<data, buf, state, present, content, man, cur, done, newBase, next, ackedOn,
-                   writes, crashes, switches, rewrites>>
+                   inflight, inflightFile, writes, crashes, switches, rewrites>>
 
-\* The process is killed and restarts with the appendonly it had. aof_buf and
-\* the child are lost; the files stay. With the AOF, it loads the files the
-\* manifest names and opens the last incremental file, or, with none, writes a
-\* base of the loaded data and a new incremental file (aofOpenIfNeededOnServerStart).
+\* The process is killed and restarts with the appendonly it had. aof_buf, the
+\* buffer handed to the bio thread but not yet written, and the child are
+\* lost; the files stay. (A kill after the bio thread wrote is the state
+\* OffloadDone reaches, so both sides of that race are explored.) With the
+\* AOF, it loads the files the manifest names and opens the last incremental
+\* file, or, with none, writes a base of the loaded data and a new
+\* incremental file (aofOpenIfNeededOnServerStart).
 Crash ==
     LET aof == state # "off"
         loaded == Restore
@@ -276,6 +352,8 @@ Crash ==
     /\ next + need <= MaxFiles
     /\ data' = loaded
     /\ buf' = <<>>
+    /\ inflight' = <<>>
+    /\ inflightFile' = 0
     /\ state' = IF aof THEN "on" ELSE "off"
     /\ child' = "none"
     /\ snap' = <<>>
@@ -301,7 +379,7 @@ Idle == UNCHANGED vars
 
 -----------------------------------------------------------------------------
 Next ==
-    \/ Write \/ Flush
+    \/ Write \/ Flush \/ OffloadFlush \/ OffloadDone
     \/ StartRewrite \/ RenameBase \/ PersistManifest \/ DeleteHistory \/ RewriteFails
     \/ StopAof \/ StartAof \/ StartSave \/ SaveDone \/ Crash
     \/ Idle
@@ -334,6 +412,7 @@ TypeOK ==
     /\ done \in {"none", "renamed", "persisted"}
     /\ next \in 0..MaxFiles
     /\ ackedOn \subseteq 1..MaxWrites
+    /\ inflightFile \in 0..MaxFiles
     /\ writes \in 0..MaxWrites
     /\ crashes \in 0..MaxCrashes
 =============================================================================

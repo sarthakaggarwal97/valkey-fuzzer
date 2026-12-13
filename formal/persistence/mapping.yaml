@@ -49,6 +49,13 @@ evidence:
 unobservable:
   Write: Client writes are not logged.
   Flush: Writing aof_buf is not logged.
+  OffloadFlush: >-
+    The handoff of aof_buf to the bio thread (tryOffloadAofFlushToBio) is not
+    logged.
+  OffloadDone: >-
+    The offloaded write's completion logs nothing on the normal path; only one
+    that outlived the soft timeout logs "Offloaded AOF write completed", so no
+    line shows the step.
   PersistManifest: >-
     Writing the manifest logs nothing; the history files' removal and
     "Background AOF rewrite finished successfully" follow it in the same pass.
@@ -72,6 +79,8 @@ state:
   rdb: {hidden: '<<>>', why: "As data."}
   next: {hidden: '0', why: "As present."}
   ackedOn: {hidden: '{}', why: "As data."}
+  inflight: {hidden: '<<>>', why: "As buf."}
+  inflightFile: {hidden: '0', why: "As present."}
   writes: {hidden: '0', why: "As data."}
   switches: {hidden: '0', why: "As StopAof."}
   rewrites: {hidden: '0', why: "Counted by the rewrite-started lines, which are not an update here."}
@@ -96,8 +105,11 @@ scenario:
   # child's temporary file, 8 the base's rename into place (RenameBase), 9-12
   # the new manifest (PersistManifest), then the history's deletion
   # (DeleteHistory). The direct scenario kills before call 9, between the
-  # rename and the manifest. The model's bounds (MaxWrites, MaxFiles, ...) set
-  # no input.
+  # rename and the manifest. The offload controls (ack_on_handoff,
+  # flush_skips_inflight) are also violated before any kill: their
+  # counterexamples end at the handoff or the rewrite's forced flush, steps no
+  # fault component triggers, so they translate the same way. The model's
+  # bounds (MaxWrites, MaxFiles, ...) set no input.
   experiment: valkey.save-crash-points
   deployment:
     mode: standalone

@@ -9,8 +9,12 @@ summary: >-
   either direction, or of an RDB save restarts from files it can load: the
   manifest names only files that exist, the AOF holds a prefix of the data
   set with no write twice, and while appendonly is yes no write replied to
-  while the AOF was on is lost. Writes replied to while appendonly yes waits
-  for its first rewrite are not promised.
+  while the AOF was on is lost. With bio-aof-offload-enabled yes and
+  appendfsync always on a primary, flushAppendOnlyFile hands aof_buf to a
+  bio thread and reply blocking holds the replies until that write and fsync
+  land; a forced flush drains the write in flight before it writes, so the
+  promise is the same. Writes replied to while appendonly yes waits for its
+  first rewrite are not promised.
 # Written by hand; a maintainer has not approved these claims yet.
 status: draft
 scope:
@@ -18,6 +22,9 @@ scope:
     functions:
       - feedAppendOnlyFile
       - flushAppendOnlyFile
+      - tryOffloadAofFlushToBio
+      - processAofBioFlushResult
+      - aofSyncNextFlush
       - rewriteAppendOnlyFileBackground
       - openNewIncrAofForAppend
       - backgroundRewriteDoneHandler
@@ -30,6 +37,16 @@ scope:
       - stopAppendOnly
       - loadAppendOnlyFiles
       - aofOpenIfNeededOnServerStart
+  - file: src/bio.c
+    functions:
+      - bioCreateAofFsyncNotifyJob
+      - bioProcessAofFlushOffload
+      - bioDrainWorker
+  - file: src/reply_blocking.c
+    functions:
+      - getAofDurableOffset
+      - notifyReplyBlockingProgress
+      - blockClientOnReplOffset
   - file: src/rdb.c
     functions:
       - rdbSave
@@ -56,7 +73,7 @@ properties:
       set: no write twice, none out of order, none missing before one that is
       there.
     holds_when: {}
-    negative_controls: [no_flush_before_rewrite, feed_while_waiting]
+    negative_controls: [no_flush_before_rewrite, feed_while_waiting, flush_skips_inflight]
     conform:
       excluded: >-
         It compares the AOF's writes with the data set's, which a run does not
@@ -68,7 +85,7 @@ properties:
       While appendonly is yes, a restart loads every write replied to while
       the AOF was on since it was last turned on.
     holds_when: {}
-    negative_controls: [ack_before_flush, current_incr_to_history]
+    negative_controls: [ack_before_flush, current_incr_to_history, ack_on_handoff]
     conform:
       excluded: >-
         It is a statement about which writes the files hold; the ledger oracle
@@ -87,6 +104,17 @@ assumptions:
     interleaves with their steps, though a kill may land between them.
   - Writing the manifest (temporary file, fsync, rename, directory fsync) replaces it atomically.
   - The RDB file is written to a temporary file, fsynced, and renamed (rdbSave), so it changes atomically.
+  - >-
+    The bio thread's offloaded write is a write(2) like the main thread's: a
+    kill keeps what it wrote, it completes or does not happen, and it goes to
+    the file whose descriptor the handoff gave it, even if the server has
+    since opened another.
+  - >-
+    A reply queued with no durability boundary (before reply blocking was
+    enabled) leaves only after a synchronous flush: toggling appendonly,
+    appendfsync or bio-aof-offload-enabled makes the next flush synchronous
+    (aofSyncNextFlush), so every reply is released either by a synchronous
+    flush or by the reap of an offloaded one, never at the handoff.
 bounds:
   MaxWrites: 3
   MaxFiles: 9
@@ -100,3 +128,12 @@ exclusions:
   - Forkless saves, the RDB preamble's format, and expiry while loading.
   - A save or rewrite that fails to fork, and SAVE (the foreground save).
   - The upgrade from a single-file AOF (aofUpgradePrepare).
+  - >-
+    Reads and other output reply blocking holds for durability: dirty-key
+    tracking (uncommitted_keys), held pub/sub messages, invalidations,
+    MONITOR output and deferred tasks. The model follows write replies only.
+  - >-
+    The offloaded write's failure and stall paths (the short write and its
+    ftruncate, aof-offload-write-timeout and its exit), aof-integrity-check,
+    which keeps the flush synchronous, and demotion or promotion while
+    writes are held.
