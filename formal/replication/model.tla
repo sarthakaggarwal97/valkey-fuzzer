@@ -18,27 +18,32 @@
 (*     (shiftReplicationId); freeing a backlog, or creating one from       *)
 (*     scratch for a full sync, takes a new ID (replicationCron,           *)
 (*     syncCommand);                                                       *)
-(*   - an RDB file carries the ID and offset only when its node has a      *)
-(*     backlog (a primary) or a primary, live or cached (a replica):       *)
-(*     rdbPopulateSaveInfo; a restart restores them (loadDataFromDisk).    *)
+(*   - a persistence file carries the ID and offset only when its node has *)
+(*     a backlog (a primary), a primary, live or cached (a replica), or a  *)
+(*     dual-channel snapshot loaded while the main channel waits:          *)
+(*     rdbPopulateSaveInfo; a restart restores them (loadDataFromDisk,     *)
+(*     restoreReplicationInfo, for an RDB file or an AOF that ends at a    *)
+(*     recorded ID and offset since valkey-io/valkey#5425).                *)
 (*                                                                         *)
 (* Dual-channel full sync (DualChannel): the primary forks a snapshot at   *)
 (* an offset ($ENDOFF), the replica asks on its main channel to continue   *)
 (* from that offset, buffers the stream, and loads the snapshot. The two   *)
-(* finish in either order. When the load finishes first, Valkey keeps the  *)
-(* replica's old ID and offset, with a new backlog after that offset,      *)
-(* until +CONTINUE arrives (replicaAfterLoadPrimaryRDB; fuzzer issue       *)
-(* #133). AdoptOnLoad = TRUE models the fix that adopts the snapshot's ID  *)
-(* and offset when the load ends.                                          *)
+(* finish in either order. AdoptOnLoad says what the replica does when the *)
+(* load finishes first (replicaAfterLoadPrimaryRDB): TRUE adopts the       *)
+(* snapshot's ID and offset, as the code at this head does; FALSE keeps    *)
+(* the old ones, with a new backlog after the old offset, until +CONTINUE  *)
+(* (fuzzer issue #133, negative control keep_old_id_on_load).              *)
 (*                                                                         *)
 (* Faults: links drop at any time, nodes crash and restart from their RDB  *)
 (* file, a load can fail, the backlog drops old entries, and an operator   *)
 (* promotes and re-points nodes in any order.                              *)
 (*                                                                         *)
 (* Not modeled: chained replicas (a replica of a replica), writes to a     *)
-(* writable replica, AOF (a restart from it restores no replication ID: a  *)
-(* save without one), expiry, and the bytes of the stream: one write is    *)
-(* one offset.                                                             *)
+(* writable replica, the AOF's files and headers (a restart from an AOF    *)
+(* that ends at a recorded ID and offset restores them through the same    *)
+(* restoreReplicationInfo as an RDB file, so Crash from a file with info   *)
+(* stands for either; one that does not ends as a file without info),      *)
+(* expiry, and the bytes of the stream: one write is one offset.           *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets
 
@@ -50,8 +55,9 @@ CONSTANTS
     MaxSwitches,  \* promotions and REPLICAOF changes
     DualChannel,  \* dual-channel-replication-enabled on every node
     AdoptOnLoad   \* TRUE: a dual-channel replica adopts the snapshot's ID and
-                  \* offset when the load ends; FALSE: Valkey keeps its old ones
-                  \* until +CONTINUE
+                  \* offset when the load ends, as the code at this head does;
+                  \* FALSE: it keeps its old ones until +CONTINUE (fuzzer
+                  \* issue #133)
 
 First == CHOOSE n \in Nodes : TRUE  \* the node that starts as the primary
 None == 0  \* no replication ID: clearReplicationId2 writes forty '0's
@@ -126,10 +132,14 @@ CanSync(r) ==
 NeedsId(p) == backlog[p] = 0
 SyncId(p) == IF NeedsId(p) THEN nextId + 1 ELSE replid[p]
 
-\* Which IDs the RDB file of n records (rdbPopulateSaveInfo).
+\* Which IDs a persistence file of n records (rdbPopulateSaveInfo): a primary
+\* with a backlog, a replica with a primary live or cached, or, since
+\* valkey-io/valkey#5425, a dual-channel replica whose snapshot loaded while
+\* the main channel waits (REPL_DUAL_CHANNEL_RDB_LOADED), which has adopted
+\* the snapshot's ID and offset when AdoptOnLoad holds.
 HasInfo(n) ==
     \/ role[n] = "primary" /\ backlog[n] # 0
-    \/ role[n] = "replica" /\ (link[n] = "up" \/ cached[n])
+    \/ role[n] = "replica" /\ (link[n] = "up" \/ cached[n] \/ link[n] = "loaded")
 
 Init ==
     /\ role = [n \in Nodes |-> IF n = First THEN "primary" ELSE "replica"]
@@ -291,8 +301,11 @@ DualLoadContinued(r) ==
 
 \* The load ends before +CONTINUE (replicaAfterLoadPrimaryRDB with the RDB
 \* channel's state at RDB_LOADED): the cached primary and the old backlog are
-\* gone, replid2 is cleared, and a backlog is created. Valkey keeps the old ID
-\* and offset until +CONTINUE, so that backlog starts after the old offset.
+\* gone, replid2 is cleared, and a backlog is created. With AdoptOnLoad the
+\* replica takes the snapshot's ID and offset now (replicaSetupAfterRdbLoad
+\* at RDB_LOADED, as the code at this head does); without it, the old ID and
+\* offset stay until +CONTINUE, and the backlog starts after the old offset
+\* (fuzzer issue #133).
 DualLoadFirst(r) ==
     /\ link[r] = "rdb"
     /\ data' = [data EXCEPT ![r] = snap[r].data]
@@ -389,8 +402,10 @@ Follow(n, q) ==
 -----------------------------------------------------------------------------
 (* Persistence *)
 
-\* SAVE or BGSAVE: the data set, with the ID and offset when rdbPopulateSaveInfo
-\* gives them; only while a crash can still load the file.
+\* SAVE or BGSAVE, and since valkey-io/valkey#5425 the AOF recording the ID
+\* and offset (an RDB base's aux fields, a RESP base's or a header's
+\* replid/reploff): the data set, with the ID and offset when
+\* rdbPopulateSaveInfo gives them; only while a crash can still load the file.
 Save(n) ==
     /\ crashes < MaxCrashes
     /\ rdb' = [rdb EXCEPT ![n] = [data |-> data[n], id |-> IF HasInfo(n) THEN replid[n] ELSE None,
@@ -399,11 +414,12 @@ Save(n) ==
     /\ UNCHANGED <<role, primaryOf, link, cached, data, off, replid, replid2, secondOff, backlog,
                    snap, nextId, writes, crashes, switches>>
 
-\* The process crashes and restarts in its role, from its RDB file
-\* (loadDataFromDisk), under a new boot ID. A primary keeps the file's ID as its
-\* secondary ID, with a backlog after the file's offset; a replica takes the
-\* file's ID and offset and caches itself as its primary. A file without them
-\* restarts the offset at 0. Its replicas lose their link.
+\* The process crashes and restarts in its role, from its RDB file or AOF
+\* (loadDataFromDisk, restoreReplicationInfo), under a new boot ID. A primary
+\* keeps the file's ID as its secondary ID, with a backlog after the file's
+\* offset; a replica takes the file's ID and offset and caches itself as its
+\* primary (replicationCachePrimaryUsingMyself). A file without them restarts
+\* the offset at 0. Its replicas lose their link.
 Crash(n) ==
     LET file == rdb[n]
         info == file.id # None
