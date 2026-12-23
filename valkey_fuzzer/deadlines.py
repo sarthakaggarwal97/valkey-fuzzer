@@ -144,20 +144,28 @@ def abandoned_calls() -> tuple[Mapping[str, str], ...]:
         return tuple({"scenario_id": scenario, "call": call.label} for scenario, call in _cancelled_calls)
 
 
-def pause(context: Any, seconds: float, reason: str) -> None:
+def pause(context: Any, seconds: float, reason: str, *, clamp: bool = False) -> None:
     """Sleep ``seconds`` with ``context.sleep``; without a context (provisioning, a test), a plain sleep.
 
     Raises :class:`WaitInterruptedError` when the run's deadline comes before the sleep ends or the runner
-    cancels the call, so a cancelled wait is never mistaken for one that simply ran out of time.
+    cancels the call, so a cancelled wait is never mistaken for one that simply ran out of time. With
+    ``clamp`` the deadline shortens the sleep instead of raising: the one clock read here decides, so a
+    caller that bounded its wait by the deadline on an earlier read never errs on the ride between the two
+    reads (a loaded host stretched it past the slack, and a poll clamped to the deadline timed out as an
+    interruption).
     """
 
     if context is None:
         time.sleep(seconds)
         return
     deadline = context.deadline
-    # A millisecond of slack: a timeout clamped to the deadline must end as a timeout, not on float rounding.
-    if deadline is not None and time.monotonic() + seconds > deadline + 1e-3:
-        raise WaitInterruptedError(f"the run's deadline came before the wait for {reason} ended")
+    if deadline is not None:
+        left = deadline - time.monotonic()
+        if clamp:
+            seconds = min(seconds, max(left, 0.0))
+        # A millisecond of slack: a timeout clamped to the deadline must end as a timeout, not on float rounding.
+        elif seconds > left + 1e-3:
+            raise WaitInterruptedError(f"the run's deadline came before the wait for {reason} ended")
     if not context.sleep(seconds):
         raise WaitInterruptedError(f"the run was cancelled while waiting for {reason}")
 
@@ -169,6 +177,7 @@ def wait_for(
     interval_s: float,
     reason: str,
     context: Any = None,
+    clamp: bool = False,
 ) -> tuple[bool, Any]:
     """Call ``check() -> (done, value)`` every ``interval_s`` until done or ``timeout_s`` pass: the last
     ``(done, value)``. This is the one wait of the harness; its watchdog is ``timeout_s``.
@@ -176,14 +185,19 @@ def wait_for(
     ``check`` runs at least once. Time is measured on the monotonic clock. Running out of ``timeout_s`` is a
     result (``done`` False); a cancelled call, or a run deadline that comes before ``timeout_s``, is not:
     both raise :class:`WaitInterruptedError` naming ``reason`` (see :func:`pause`). A caller that wants the
-    deadline to end the wait quietly passes ``timeout_s`` already clamped to it. An exception from ``check``
-    propagates.
+    deadline to end the wait quietly passes ``clamp``: the wait ends at the deadline as a timeout. Clamping
+    here, from the one clock read that anchors the wait, not in the caller: a timeout the caller clamped
+    rests on an earlier read, and the ride between the two reads ran past :func:`pause`'s slack on a loaded
+    host, erring the run on the deadline it was clamped to. An exception from ``check`` propagates.
     """
 
     end = time.monotonic() + max(timeout_s, 0.0)
+    deadline = getattr(context, "deadline", None) if clamp else None
+    if deadline is not None:
+        end = min(end, deadline)
     while True:
         done, value = check()
         left = end - time.monotonic()
         if done or left <= 0:
             return done, value
-        pause(context, min(max(interval_s, 0.0), left), reason)
+        pause(context, min(max(interval_s, 0.0), left), reason, clamp=clamp)

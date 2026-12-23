@@ -34,7 +34,7 @@ def poll_until(
     """
 
     return wait_for(
-        check, timeout_s=remaining(context, timeout_s), interval_s=interval_s, reason="the condition", context=context
+        check, timeout_s=timeout_s, interval_s=interval_s, reason="the condition", context=context, clamp=True
     )
 
 

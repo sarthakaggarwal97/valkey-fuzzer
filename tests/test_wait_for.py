@@ -43,3 +43,21 @@ def test_a_deadline_before_the_timeout_raises_but_a_clamped_poll_times_out():
     assert poll_until(
         lambda: (False, "v"), timeout_s=60, interval_s=0.01, context=_context(deadline=time.monotonic() + 0.05)
     ) == (False, "v")
+
+
+def test_a_clamped_poll_times_out_on_a_loaded_host_too(monkeypatch):
+    # Every clock read costs 2ms, as on a loaded host: the ride between poll_until's deadline read and
+    # wait_for's anchor read must not turn the deadline into a WaitInterruptedError.
+    now = [0.96]
+
+    def monotonic():
+        now[0] += 0.002
+        return now[0]
+
+    def sleep(seconds):
+        now[0] += seconds
+        return True
+
+    monkeypatch.setattr("time.monotonic", monotonic)
+    context = SimpleNamespace(deadline=1.0, sleep=sleep)
+    assert poll_until(lambda: (False, "v"), timeout_s=60, interval_s=0.01, context=context) == (False, "v")
