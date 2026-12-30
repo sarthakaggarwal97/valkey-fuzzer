@@ -2366,6 +2366,21 @@ def test_the_acl_check_leaves_out_a_command_no_rule_refuses(builds):
         # As in the walk's test of valkey-io/valkey#3360 (fuzzer#93): WATCH inside MULTI, refused before the ACL.
         ("Command 'watch' not allowed inside a transaction", True),
         ("unknown subcommand 'x'. Try CLIENT HELP.", True),
+        # As in the walk's test of valkey-io/valkey#6207 (fuzzer#279): SCRIPT DEBUG's enable-script-debug gate,
+        # like DEBUG's and MODULE's, answers before the ACL.
+        (
+            'SCRIPT DEBUG command not allowed. If the enable-script-debug option is set to "local", you can run '
+            "it from a local connection, otherwise you need to set this option in the configuration file, and "
+            "then restart the server.",
+            True,
+        ),
+        (
+            'DEBUG command not allowed. If the enable-debug-command option is set to "local", you can run it '
+            "from a local connection, otherwise you need to set this option in the configuration file, and then "
+            "restart the server.",
+            True,
+        ),
+        ("SCRIPT DEBUG command not allowed inside a cluster", False),
         ("WATCH inside MULTI is not allowed", False),
     ],
 )

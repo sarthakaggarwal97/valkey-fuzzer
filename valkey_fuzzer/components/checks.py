@@ -141,9 +141,13 @@ RUNS_OTHERS = ("EVAL", "EVALSHA", "EVAL_RO", "EVALSHA_RO", "FCALL", "FCALL_RO")
 # message ("User default has no permissions to run the 'hset' command", "No permissions to access a key").
 _NOPERM = "no permissions"
 # Errors Valkey replies before it checks a command's permissions, so a refused command may reply them. A newer
-# Valkey names the command it refuses inside a transaction ("Command 'watch' not allowed inside a transaction").
+# Valkey names the command it refuses inside a transaction ("Command 'watch' not allowed inside a transaction"),
+# and gates DEBUG, MODULE and SCRIPT DEBUG behind enable-* configs it checks first ("SCRIPT DEBUG command not
+# allowed. If the enable-script-debug option is set to \"local\", ...").
 BEFORE_ACL = re.compile(
-    r"unknown command|unknown subcommand|wrong number of arguments|Command (?:'[^']*' )?not allowed inside a transaction"
+    r"unknown command|unknown subcommand|wrong number of arguments"
+    r"|Command (?:'[^']*' )?not allowed inside a transaction"
+    r"|\S+(?: DEBUG)? command not allowed\. If the enable-"
 )
 # ACL categories of speed, not function: never the one the ACL check denies.
 _SPEED = ("@fast", "@slow")
